@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VACUUM 快照诊断 · PostgreSQL 演练台</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="topbar">
+  <h1>VACUUM 快照诊断</h1>
+  <p class="sub">普通 VACUUM 跑完后，读快照是否还留住了旧行版本？本轮样例表每次只做一轮更新，测量全部来自真实数据库会话。</p>
+  <nav class="nav">
+    <a href="/">行锁演练</a>
+    <a href="/vacuum" class="active">VACUUM 快照诊断</a>
+  </nav>
+</header>
+
+<main>
+{% if error %}<div class="banner banner-error" role="alert">{{ error }}</div>{% endif %}
+{% if message %}<div class="banner banner-ok" role="status">{{ message }}</div>{% endif %}
+
+<section class="panel actions">
+  <form method="post" action="/vacuum/start" class="inline">
+    <button type="submit" class="btn btn-primary">开始新一轮诊断</button>
+  </form>
+  <span class="hint">
+    新一轮会先结束并释放上一轮快照。快照只由发起页维持：页面关闭或断网
+    {{ heartbeat_timeout | int }} 秒后，服务器会释放数据库中的快照。
+  </span>
+</section>
+
+{% if snapshot %}
+{% set s = snapshot %}
+<section class="panel" id="vacuum-panel"
+         data-vacuum-id="{{ s.id }}"
+         data-phase="{{ s.phase }}"
+         data-page-key="{{ page_key or '' }}"
+         data-is-initiator="{{ '1' if is_initiator else '0' }}"
+         data-heartbeat-interval="{{ heartbeat_interval }}"
+         data-heartbeat-timeout="{{ heartbeat_timeout }}">
+  <div class="panel-head">
+    <h2>第 {{ s.round }} 轮 <span class="mono small">#{{ s.id[:8] }}</span></h2>
+    <span class="status status-{{ s.phase }}" id="phase-badge">{{ s.phase_label }}</span>
+  </div>
+  <p class="meta">
+    阶段 <span class="mono" id="phase-code">{{ s.phase }}</span>
+    · 创建 <span class="mono">{{ s.created_at }}</span>
+    {% if s.ended_at %} · 结束 <span class="mono">{{ s.ended_at }}</span>{% endif %}
+  </p>
+  {% if s.phase_note %}<div class="banner {{ 'banner-error' if s.phase in ('snapshot_lost', 'measure_failed', 'error') else 'banner-warn' }}" id="phase-note">{{ s.phase_note }}</div>{% endif %}
+  {% if s.db_error %}<div class="banner banner-error">数据库读取异常：{{ s.db_error }}</div>{% endif %}
+  {% if not is_initiator and s.is_running %}
+  <div class="banner banner-warn">
+    本页面不是本轮发起页，只能查看，不能维持或结束快照。快照由发起页的心跳维持。
+  </div>
+  {% endif %}
+
+  <div class="grid">
+    <article class="card card-holder">
+      <h3>快照会话（可重复读，本应用创建）</h3>
+      <dl class="kv">
+        <dt>PID</dt><dd class="mono" id="snap-pid">{{ s.snapshot.pid if s.snapshot.pid is not none else '—' }}</dd>
+        <dt>会话启动时间</dt><dd class="mono">{{ s.snapshot.backend_start or '—' }}</dd>
+        <dt>应用名</dt><dd class="mono small">{{ s.snapshot.application_name }}</dd>
+        <dt>隔离级别</dt><dd class="mono">{{ s.isolation or '—' }}</dd>
+        <dt>事务开始</dt><dd class="mono">{{ s.snapshot.xact_start or '—' }}</dd>
+        <dt>当前状态</dt>
+        <dd id="snap-state">
+          {% if s.snapshot.alive %}<span class="tag tag-ok">{{ s.snapshot.state }}</span>
+          {% elif s.snapshot.released %}<span class="tag tag-ok">已释放（数据库确认）</span>
+          {% elif s.snapshot.pid %}<span class="tag tag-bad">已不在数据库</span>
+          {% else %}—{% endif %}
+        </dd>
+        <dt>快照读数</dt><dd class="mono" id="snap-reading">{{ s.snapshot.reading if s.snapshot.reading is not none else '—' }}</dd>
+        <dt>释放时间</dt><dd class="mono">{{ s.snapshot.released_at or '—' }}</dd>
+      </dl>
+    </article>
+
+    <article class="card card-waiter">
+      <h3>样例表 vacuum_drill_counter</h3>
+      <dl class="kv">
+        <dt>当前读数</dt><dd class="mono" id="current-reading">{{ s.current_reading if s.current_reading is not none else '—' }}</dd>
+        <dt>基线行版本</dt>
+        <dd class="mono">{% if s.baseline %}reading={{ s.baseline.reading }}，xmin={{ s.baseline.xmin }}{% else %}—{% endif %}</dd>
+        <dt>基线更新时间</dt><dd class="mono">{{ s.baseline.updated_at if s.baseline else '—' }}</dd>
+        <dt>心跳</dt>
+        <dd id="heartbeat">
+          {% if s.is_running %}
+            <span class="mono" id="heartbeat-count">{{ s.heartbeat.count }}</span> 次，
+            最近 <span class="mono" id="heartbeat-age">{{ s.heartbeat.age_seconds }}</span> 秒前；
+            <span id="heartbeat-deadline">
+              {% if is_initiator %}剩余 <span class="mono">{{ s.heartbeat.deadline_in_seconds }}</span> 秒
+              {% else %}非发起页不发送心跳{% endif %}
+            </span>
+          {% else %}本轮已结束{% endif %}
+        </dd>
+        <dt>测量约束</dt>
+        <dd class="hint">两次测量之间不再更新样例表；VACUUM 前后都会复核 reading 与 xmin。</dd>
+      </dl>
+    </article>
+  </div>
+
+  <div class="blockers">
+    <h4>实测结果（每轮最多两次，均在同一张样例表上）</h4>
+    <table class="tbl" id="measurements">
+      <thead>
+        <tr>
+          <th>测量</th><th>快照状态</th><th>快照读数 / 当前读数</th>
+          <th>移除的旧版本</th><th>仍留在表中的旧版本</th><th>VACUUM 后行数（live / dead）</th>
+          <th>可回收 cutoff（滞后 XID）</th><th>完成时间</th>
+        </tr>
+      </thead>
+      <tbody>
+      {% for m in [s.first, s.second] if m %}
+        <tr id="measure-{{ m.label }}">
+          <td>{{ '首测（快照打开）' if m.label == 'first' else '复测（快照结束后）' }}</td>
+          <td>{{ '快照打开' if m.snapshot_open else '快照已结束' }}</td>
+          <td class="mono">{{ m.snapshot_reading if m.snapshot_reading is not none else '—' }} / {{ m.current_reading if m.current_reading is not none else '—' }}</td>
+          <td class="mono"><strong>{{ m.removed }}</strong></td>
+          <td class="mono"><strong>{{ m.retained }}</strong></td>
+          <td class="mono">{{ m.live_tuples_after if m.live_tuples_after is not none else '—' }} / {{ m.dead_tuples_after if m.dead_tuples_after is not none else '—' }}</td>
+          <td class="mono">{{ m.removable_cutoff if m.removable_cutoff is not none else '—' }}{% if m.cutoff_age_xids is not none %}（{{ m.cutoff_age_xids }}）{% endif %}</td>
+          <td class="mono">{{ m.finished_at }}</td>
+        </tr>
+      {% else %}
+        <tr><td colspan="8" class="hint">尚无测量结果。</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% if s.first and s.first.snapshot_reread is not none %}
+    <p class="hint">
+      首测 VACUUM 之后，快照会话复读样例表仍为
+      <span class="mono">{{ s.first.snapshot_reread }}</span>
+      {% if s.current_reading is not none %}（当前读数 {{ s.current_reading }}）{% endif %}。
+    </p>
+    {% endif %}
+    {% if s.second and s.second.pinning_sessions %}
+    <details class="pin-details">
+      <summary>复测时其他可能钉住旧版本的会话</summary>
+      <table class="tbl">
+        <thead><tr><th>PID</th><th>应用名</th><th>状态</th><th>backend_xmin</th><th>事务时长（秒）</th><th>是否影响回收</th></tr></thead>
+        <tbody>
+        {% for p in s.second.pinning_sessions %}
+          <tr>
+            <td class="mono">{{ p.pid }}</td>
+            <td class="mono">{{ p.application_name or '—' }}</td>
+            <td>{{ p.state }}</td>
+            <td class="mono">{{ p.backend_xmin }}</td>
+            <td class="mono">{{ p.xact_age_seconds }}</td>
+            <td>{{ '是' if p.blocks_cleanup else '否' }}</td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </details>
+    {% endif %}
+  </div>
+
+  {% if s.verdict %}
+  <section class="verdict {{ 'verdict-ok' if s.verdict.status in ('snapshot_retained', 'no_retention') else ('verdict-bad' if s.verdict.status == 'inconclusive' else 'verdict-neutral') }}" id="verdict">
+    <h3>
+      {% if s.verdict.status == 'snapshot_retained' %}快照确实留住了旧版本
+      {% elif s.verdict.status == 'no_retention' %}未观察到留住
+      {% elif s.verdict.status == 'inconclusive' %}无法确认
+      {% elif s.verdict.status == 'unexpected' %}结果不符合预期
+      {% elif s.verdict.status == 'compared' %}两次结果已比较
+      {% else %}尚待复测{% endif %}
+    </h3>
+    <p class="verdict-text">{{ s.verdict.text }}</p>
+    {% if s.verdict.first is defined and s.verdict.second is defined %}
+    <dl class="kv">
+      <dt>首测（快照打开）</dt>
+      <dd class="mono">移除 {{ s.verdict.first.removed }}，仍在表 {{ s.verdict.first.retained }}</dd>
+      <dt>复测（快照结束）</dt>
+      <dd class="mono">移除 {{ s.verdict.second.removed }}，仍在表 {{ s.verdict.second.retained }}</dd>
+    </dl>
+    {% endif %}
+  </section>
+  {% endif %}
+
+  <div class="controls">
+    {% if is_initiator and s.phase == 'first_measured' %}
+    <form method="post" action="/vacuum/{{ s.id }}/end-snapshot" class="inline"
+          onsubmit="return confirm('结束快照（关闭 PID {{ s.snapshot.pid }} 的快照会话），随后在同一张样例表上复测。继续？');">
+      <input type="hidden" name="key" value="{{ page_key }}">
+      <button type="submit" class="btn btn-danger">结束快照并复测</button>
+    </form>
+    {% elif is_initiator and s.phase == 'snapshot_open' %}
+      <span class="hint">首测完成后才能结束快照并复测。</span>
+    {% elif is_initiator and s.is_running %}
+      <span class="hint">本轮测量进行中，请等待完成。</span>
+    {% elif not is_initiator and s.is_running %}
+      <span class="hint">只有发起页可以结束快照；其他页面仅可查看。</span>
+    {% endif %}
+    {% if is_initiator and s.is_running %}
+    <form method="post" action="/vacuum/{{ s.id }}/end" class="inline">
+      <input type="hidden" name="key" value="{{ page_key }}">
+      <button type="submit" class="btn">结束本轮（释放快照）</button>
+    </form>
+    {% endif %}
+    {% if not s.is_running and s.phase != 'done' %}
+    <form method="post" action="/vacuum/start" class="inline">
+      <button type="submit" class="btn btn-primary">重新开始</button>
+    </form>
+    {% endif %}
+  </div>
+
+  <div class="blockers">
+    <h4>阶段记录</h4>
+    <ol class="timeline" id="phase-history">
+      {% for h in s.phase_history %}
+      <li><span class="mono">{{ h.at }}</span> · <span class="mono">{{ h.phase }}</span>{% if h.note %} — {{ h.note }}{% endif %}</li>
+      {% endfor %}
+    </ol>
+  </div>
+</section>
+{% else %}
+<section class="panel empty">
+  <p>当前没有诊断记录。点击“开始新一轮诊断”会在样例表上打开一个可重复读快照，并由另一连接提交一次更新。</p>
+</section>
+{% endif %}
+
+{% if recent %}
+<section class="panel">
+  <h2>最近诊断</h2>
+  <table class="tbl">
+    <thead><tr><th>轮次</th><th>创建</th><th>快照 PID</th><th>阶段</th><th>首测（移除 / 仍在表）</th><th>复测（移除 / 仍在表）</th><th></th></tr></thead>
+    <tbody>
+    {% for r in recent %}
+      <tr>
+        <td>#{{ r.round }} <span class="mono small">{{ r.id[:8] }}</span></td>
+        <td class="mono">{{ r.created_at }}</td>
+        <td class="mono">{{ r.snapshot.pid or '—' }}</td>
+        <td><span class="status status-{{ r.phase }}">{{ r.phase_label }}</span></td>
+        <td class="mono">{% if r.first %}{{ r.first.removed }} / {{ r.first.retained }}{% else %}—{% endif %}</td>
+        <td class="mono">{% if r.second %}{{ r.second.removed }} / {{ r.second.retained }}{% else %}—{% endif %}</td>
+        <td><a href="/vacuum/{{ r.id }}">查看</a></td>
+      </tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  <p class="hint">查看历史记录不会维持任何快照；只有发起页持有本轮凭据。</p>
+</section>
+{% endif %}
+</main>
+
+<script src="/static/vacuum.js"></script>
+</body>
+</html>

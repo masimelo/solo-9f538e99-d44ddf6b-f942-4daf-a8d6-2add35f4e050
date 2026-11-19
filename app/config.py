@@ -39,6 +39,14 @@ class Settings:
     refused_wait_seconds: float
     # Abandoned active drills are cleaned up after this many seconds.
     drill_ttl_seconds: float
+    # The VACUUM diagnostic keeps a repeatable-read snapshot open only while the
+    # page that started the round keeps sending heartbeats.  Without a heartbeat
+    # for this long the snapshot session is released.
+    diag_heartbeat_timeout_seconds: float
+    # Suggested heartbeat period handed to the browser page.
+    diag_heartbeat_interval_seconds: float
+    # How often the server checks heartbeats / snapshot liveness.
+    diag_watchdog_interval_seconds: float
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -52,6 +60,15 @@ class Settings:
             release_wait_seconds=_float_env("RELEASE_WAIT_SECONDS", 10.0),
             refused_wait_seconds=_float_env("REFUSED_WAIT_SECONDS", 2.0),
             drill_ttl_seconds=_float_env("DRILL_TTL_SECONDS", 1800.0),
+            diag_heartbeat_timeout_seconds=_float_env(
+                "DIAG_HEARTBEAT_TIMEOUT_SECONDS", 25.0
+            ),
+            diag_heartbeat_interval_seconds=_float_env(
+                "DIAG_HEARTBEAT_INTERVAL_SECONDS", 5.0
+            ),
+            diag_watchdog_interval_seconds=_float_env(
+                "DIAG_WATCHDOG_INTERVAL_SECONDS", 1.0
+            ),
         )
 
 
